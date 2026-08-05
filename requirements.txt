@@ -1,6 +1,7 @@
 streamlit>=1.32.0
 pandas>=2.0.0
 numpy>=1.24.0
-yfinance>=0.2.40
 plotly>=5.20.0
+requests>=2.31.0
+streamlit-autorefresh>=1.0.1
  

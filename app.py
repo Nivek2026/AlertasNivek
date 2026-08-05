@@ -20,6 +20,7 @@ LIMITACIONES HONESTAS:
 """
 
 import time
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -372,6 +373,21 @@ st.sidebar.subheader("Rango de datos (escaneo rápido)")
 scan_bars_5m = st.sidebar.slider("Velas 5m por símbolo (escaneo)", 100, 600, 200, step=50)
 scan_bars_1h = st.sidebar.slider("Velas 1h por símbolo (escaneo)", 100, 400, 200, step=50)
 
+st.sidebar.subheader("🕒 Zona horaria")
+TZ_OPTIONS = ["Europe/Rome", "Europe/Madrid", "UTC", "America/Bogota", "America/Mexico_City",
+              "America/Argentina/Buenos_Aires", "America/New_York"]
+tz_name = st.sidebar.selectbox("Mostrar horas en", TZ_OPTIONS, index=0,
+                                help="Los datos llegan en UTC; aquí se convierten a tu hora local.")
+LOCAL_TZ = ZoneInfo(tz_name)
+
+
+def to_local(ts: pd.Timestamp) -> pd.Timestamp:
+    """Convierte un timestamp (naive o UTC) a la zona horaria elegida."""
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert(LOCAL_TZ)
+
+
 st.sidebar.subheader("📲 Alertas de Telegram")
 tg_enabled = st.sidebar.checkbox("Activar alertas a Telegram", value=False)
 tg_token = st.sidebar.text_input("Token del bot", type="password",
@@ -448,10 +464,11 @@ for sym, df5 in results.items():
 if new_alerts and tg_enabled and tg_token and tg_chat_id:
     for sym, tipo, ts, price in new_alerts:
         emoji = "🟢" if tipo == "LONG" else "🔴"
+        ts_local = to_local(ts)
         msg = (
             f"{emoji} {tipo} — {sym} (PERP)\n"
             f"Precio: {price:.4f}\n"
-            f"Hora: {ts.strftime('%Y-%m-%d %H:%M UTC')}"
+            f"Hora: {ts_local.strftime('%Y-%m-%d %H:%M')} ({tz_name})"
         )
         send_telegram_message(tg_token, tg_chat_id, msg)
 
@@ -478,7 +495,7 @@ for sym in symbols:
     if not sig_rows.empty:
         s = sig_rows.iloc[-1]
         tipo = "LONG" if s["long_signal"] else "SHORT"
-        last_sig_txt = f"{tipo} @ {sig_rows.index[-1].strftime('%m-%d %H:%M')}"
+        last_sig_txt = f"{tipo} @ {to_local(sig_rows.index[-1]).strftime('%m-%d %H:%M')}"
 
     estado = "Armado LONG 🟢" if last["armed_long"] else (
         "Armado SHORT 🔴" if last["armed_short"] else "Sin armar ⚪")
@@ -522,6 +539,9 @@ if valid_symbols:
     if err_detail:
         st.error(err_detail)
     else:
+        df5_detail = df5_detail.copy()
+        df5_detail.index = df5_detail.index.map(to_local).tz_localize(None)
+
         fig = go.Figure()
         fig.add_trace(go.Candlestick(
             x=df5_detail.index, open=df5_detail["Open"], high=df5_detail["High"],
@@ -555,7 +575,8 @@ if valid_symbols:
             sig_hist["Tipo"] = np.where(sig_hist["long_signal"], "LONG", "SHORT")
             hist = sig_hist[["Tipo", "Close", "rsi1h"]].rename(
                 columns={"Close": "Precio", "rsi1h": "RSI 1H"})
-            hist.index.name = "Fecha/Hora"
+            hist.index = hist.index.map(to_local).tz_localize(None)
+            hist.index.name = f"Fecha/Hora ({tz_name})"
             st.dataframe(hist.sort_index(ascending=False), use_container_width=True)
         else:
             st.info("Sin señales en el rango seleccionado para este símbolo.")
@@ -567,7 +588,3 @@ st.caption(
     "Las alertas de Telegram sólo se disparan mientras esta app se está "
     "ejecutando activamente (no es un proceso 24/7 en background)."
 )
- 
-
-
-

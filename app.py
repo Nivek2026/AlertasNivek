@@ -157,61 +157,78 @@ def pivot_low(low: pd.Series, left: int, right: int) -> pd.Series:
 
 def eval_divergence_1h(df1h: pd.DataFrame, rsi_len: int, os_lvl: float,
                         ob_lvl: float, max_dist_bars: int):
+    """Divergencia estructural basada en PICOS reales del RSI (giros), no en
+    simples cruces de umbral:
+
+    Punto A (ancla): el primer pico de RSI que entra en sobrecompra/sobreventa.
+    Mientras los picos siguientes sigan siendo más extremos (más altos para
+    sobrecompra, más bajos para sobreventa), el ancla se sigue moviendo a ese
+    pico más extremo — no se congela en el primero.
+
+    Punto B (confirmación): el primer pico posterior que sea MENOS extremo que
+    el ancla, ocurriendo con un precio que SÍ hace un nuevo extremo (más alto
+    para bajista, más bajo para alcista). Ahí se confirma la divergencia y se
+    congela todo hasta que el RSI vuelva a tocar la zona y arme un ciclo nuevo,
+    o hasta que expire por tiempo (max_dist_bars).
+    """
     rsi = compute_rsi(df1h["Close"], rsi_len)
-
-    bull_div = np.zeros(len(df1h), dtype=bool)
-    bear_div = np.zeros(len(df1h), dtype=bool)
-
-    anchor_low_price = np.nan
-    anchor_low_rsi = np.nan
-    anchor_low_time = None
-
-    anchor_high_price = np.nan
-    anchor_high_rsi = np.nan
-    anchor_high_time = None
+    n = len(df1h)
+    bull_div = np.zeros(n, dtype=bool)
+    bear_div = np.zeros(n, dtype=bool)
 
     times = df1h.index
-    lows = df1h["Low"].values
     highs = df1h["High"].values
+    lows = df1h["Low"].values
+    r = rsi.values
     max_delta = pd.Timedelta(hours=max_dist_bars)
 
-    for i in range(len(df1h)):
+    anchor_high = None  # (precio, rsi, hora)
+    anchor_low = None
+
+    for i in range(1, n - 1):
         t = times[i]
-        low, high, r = lows[i], highs[i], rsi.iloc[i]
 
-        if r <= os_lvl:
-            if np.isnan(anchor_low_price) or low < anchor_low_price:
-                anchor_low_price, anchor_low_rsi, anchor_low_time = low, r, t
+        if anchor_high is not None and (t - anchor_high[2]) > max_delta:
+            anchor_high = None
+        if anchor_low is not None and (t - anchor_low[2]) > max_delta:
+            anchor_low = None
 
-        if (anchor_low_time is not None and t > anchor_low_time
-                and (t - anchor_low_time) <= max_delta):
-            if low <= anchor_low_price * 1.002 and r > anchor_low_rsi:
-                bull_div[i] = True
+        is_peak = r[i - 1] < r[i] and r[i] >= r[i + 1]      # giro hacia abajo del RSI
+        is_trough = r[i - 1] > r[i] and r[i] <= r[i + 1]    # giro hacia arriba del RSI
 
-        if anchor_low_time is not None and (t - anchor_low_time) > max_delta:
-            anchor_low_price = np.nan
+        if is_peak:
+            peak_price, peak_r = highs[i], r[i]
+            if anchor_high is None:
+                if peak_r >= ob_lvl:
+                    anchor_high = (peak_price, peak_r, t)
+            else:
+                if peak_r > anchor_high[1]:
+                    anchor_high = (peak_price, peak_r, t)  # ancla sigue al pico más alto
+                elif peak_r < anchor_high[1] and peak_price > anchor_high[0]:
+                    bear_div[i] = True
+                    anchor_high = None  # confirmado: se congela, requiere ciclo nuevo
 
-        if r >= ob_lvl:
-            if np.isnan(anchor_high_price) or high > anchor_high_price:
-                anchor_high_price, anchor_high_rsi, anchor_high_time = high, r, t
-
-        if (anchor_high_time is not None and t > anchor_high_time
-                and (t - anchor_high_time) <= max_delta):
-            if high >= anchor_high_price * 0.998 and r < anchor_high_rsi:
-                bear_div[i] = True
-
-        if anchor_high_time is not None and (t - anchor_high_time) > max_delta:
-            anchor_high_price = np.nan
+        if is_trough:
+            trough_price, trough_r = lows[i], r[i]
+            if anchor_low is None:
+                if trough_r <= os_lvl:
+                    anchor_low = (trough_price, trough_r, t)
+            else:
+                if trough_r < anchor_low[1]:
+                    anchor_low = (trough_price, trough_r, t)  # ancla sigue al piso más bajo
+                elif trough_r > anchor_low[1] and trough_price < anchor_low[0]:
+                    bull_div[i] = True
+                    anchor_low = None  # confirmado: se congela, requiere ciclo nuevo
 
     return pd.DataFrame(
-        {"rsi1h": rsi.values, "bullDiv1h_raw": bull_div, "bearDiv1h_raw": bear_div},
-        index=df1h.index,
+        {"rsi1h": r, "bullDiv1h_raw": bull_div, "bearDiv1h_raw": bear_div},
+        index=times,
     )
 
 
 def build_signals(user_symbol: str, ema_len: int, fb_l: int, fb_r: int, expiry: int,
                    rsi_len: int, os_lvl: float, ob_lvl: float, max_dist: int,
-                   use_div: bool, use_ob: bool, mode_and: bool,
+                   use_div: bool, risk_reward: float, sl_buffer_pct: float,
                    bars_5m: int, bars_1h: int):
     symbol = to_bitunix_symbol(user_symbol)
     df5 = fetch_bitunix_klines(symbol, "5m", bars_5m)
@@ -233,6 +250,8 @@ def build_signals(user_symbol: str, ema_len: int, fb_l: int, fb_r: int, expiry: 
     n = len(df5)
     armed_short_arr = np.zeros(n, dtype=bool)
     armed_long_arr = np.zeros(n, dtype=bool)
+    last_ph_arr = np.full(n, np.nan)  # pivote alto activo en cada vela (SL de SHORT)
+    last_pl_arr = np.full(n, np.nan)  # pivote bajo activo en cada vela (SL de LONG)
 
     close = df5["Close"].values
     high = df5["High"].values
@@ -255,9 +274,14 @@ def build_signals(user_symbol: str, ema_len: int, fb_l: int, fb_r: int, expiry: 
 
         armed_short_arr[i] = armed_short
         armed_long_arr[i] = armed_long
+        last_ph_arr[i] = last_ph
+        last_pl_arr[i] = last_pl
 
     df5["armed_short"] = armed_short_arr
     df5["armed_long"] = armed_long_arr
+    df5["sl_short"] = last_ph_arr  # nivel de invalidación (pivote alto) para SHORT
+    df5["sl_long"] = last_pl_arr   # nivel de invalidación (pivote bajo) para LONG
+
 
     ema = df5["ema"].values
     op = df5["Open"].values
@@ -302,22 +326,106 @@ def build_signals(user_symbol: str, ema_len: int, fb_l: int, fb_r: int, expiry: 
     df5["bull_div_active"] = active_bull
     df5["bear_div_active"] = active_bear
 
-    os_ok = use_ob & (df5["rsi1h"] <= os_lvl)
-    ob_ok = use_ob & (df5["rsi1h"] >= ob_lvl)
-
-    if mode_and:
-        long_filter = (~use_div | df5["bull_div_active"]) & (~use_ob | os_ok)
-        short_filter = (~use_div | df5["bear_div_active"]) & (~use_ob | ob_ok)
-    else:
-        no_filters = (not use_div) and (not use_ob)
-        long_filter = df5["bull_div_active"] | os_ok | no_filters
-        short_filter = df5["bear_div_active"] | ob_ok | no_filters
+    # Único filtro de 1H: divergencia estructural (ya exige por diseño que el
+    # ancla haya partido de sobrecompra/sobreventa). Si "use_div" está
+    # desactivado, no se exige ningún filtro de 1H (siempre pasa).
+    long_filter = df5["bull_div_active"] if use_div else pd.Series(True, index=df5.index)
+    short_filter = df5["bear_div_active"] if use_div else pd.Series(True, index=df5.index)
 
     long_raw = df5["armed_long"] & df5["cross_up"]
     short_raw = df5["armed_short"] & df5["cross_down"]
 
-    df5["long_signal"] = long_raw & long_filter
-    df5["short_signal"] = short_raw & short_filter
+    long_candidate = (long_raw & long_filter).values
+    short_candidate = (short_raw & short_filter).values
+    armed_long_vals = df5["armed_long"].values
+    armed_short_vals = df5["armed_short"].values
+
+    long_signal_arr = np.zeros(n, dtype=bool)
+    short_signal_arr = np.zeros(n, dtype=bool)
+    armed_long_display = np.zeros(n, dtype=bool)
+    armed_short_display = np.zeros(n, dtype=bool)
+
+    # Igual que "if longSig: armedLong := false" / "if shortSig: armedShort :=
+    # false" en el Pine original: en cuanto se dispara una señal, el armado se
+    # consume y no vuelve a disparar hasta que un pivote nuevo lo arme de nuevo.
+    long_consumed = False
+    short_consumed = False
+    prev_armed_long = False
+    prev_armed_short = False
+
+    for i in range(n):
+        armed_long_now = armed_long_vals[i]
+        armed_short_now = armed_short_vals[i]
+
+        if armed_long_now and not prev_armed_long:
+            long_consumed = False  # pivote nuevo -> nuevo ciclo de armado
+        if armed_short_now and not prev_armed_short:
+            short_consumed = False
+
+        if armed_long_now and not long_consumed and long_candidate[i]:
+            long_signal_arr[i] = True
+            long_consumed = True
+        if armed_short_now and not short_consumed and short_candidate[i]:
+            short_signal_arr[i] = True
+            short_consumed = True
+
+        armed_long_display[i] = armed_long_now and not long_consumed
+        armed_short_display[i] = armed_short_now and not short_consumed
+
+        if not armed_long_now:
+            long_consumed = False
+        if not armed_short_now:
+            short_consumed = False
+
+        prev_armed_long = armed_long_now
+        prev_armed_short = armed_short_now
+
+    df5["long_signal"] = long_signal_arr
+    df5["short_signal"] = short_signal_arr
+    df5["armed_long"] = armed_long_display    # ya refleja el consumo del armado
+    df5["armed_short"] = armed_short_display
+
+    # Entrada / SL / TP: el SL es el propio pivote que armó la señal (nivel de
+    # invalidación del setup); el TP se calcula con la relación riesgo:beneficio
+    # configurada, medida desde la entrada hasta el SL.
+    df5["entry"] = np.nan
+    df5["sl"] = np.nan
+    df5["tp"] = np.nan
+
+    long_mask = df5["long_signal"].values
+    short_mask = df5["short_signal"].values
+    entry_px = df5["ema"].values  # entrada = nivel de la EMA en la vela de la señal, no el cierre
+    sl_long_px = df5["sl_long"].values
+    sl_short_px = df5["sl_short"].values
+
+    entry_arr = df5["entry"].values.copy()
+    sl_arr = df5["sl"].values.copy()
+    tp_arr = df5["tp"].values.copy()
+
+    for i in range(len(df5)):
+        if long_mask[i] and not np.isnan(sl_long_px[i]):
+            entry_arr[i] = entry_px[i]
+            sl_arr[i] = sl_long_px[i] * (1 - sl_buffer_pct / 100)  # un poco más abajo del pivote
+            risk = entry_px[i] - sl_arr[i]
+            tp_arr[i] = entry_px[i] + risk * risk_reward
+        elif short_mask[i] and not np.isnan(sl_short_px[i]):
+            entry_arr[i] = entry_px[i]
+            sl_arr[i] = sl_short_px[i] * (1 + sl_buffer_pct / 100)  # un poco más arriba del pivote
+            risk = sl_arr[i] - entry_px[i]
+            tp_arr[i] = entry_px[i] - risk * risk_reward
+
+    df5["entry"] = entry_arr
+    df5["sl"] = sl_arr
+    df5["tp"] = tp_arr
+
+    # Equivalente a barstate.isconfirmed en Pine: no disparar señales sobre la
+    # última vela si todavía sigue en formación (no ha cerrado). Se sigue
+    # mostrando en el gráfico, pero no cuenta como señal hasta que cierre.
+    if len(df5) > 0:
+        last_candle_open = df5.index[-1]
+        candle_close_time = last_candle_open + pd.Timedelta(minutes=5)
+        if pd.Timestamp.now(tz="UTC") < candle_close_time:
+            df5.loc[df5.index[-1], ["long_signal", "short_signal"]] = False
 
     return df5, None
 
@@ -366,8 +474,16 @@ max_dist = st.sidebar.number_input("Distancia máxima entre picos (horas)", min_
 
 st.sidebar.subheader("Condiciones exigidas")
 use_div = st.sidebar.checkbox("Usar divergencia 1H", value=True)
-use_ob = st.sidebar.checkbox("Usar sobrecompra/sobreventa 1H", value=True)
-mode = st.sidebar.radio("Combinación de filtros", ["Cualquiera (OR)", "Todas (AND)"])
+
+st.sidebar.subheader("🎯 Gestión de riesgo (SL / TP)")
+sl_buffer_pct = st.sidebar.slider(
+    "Margen del SL más allá del pivote (%)", 0.0, 2.0, 0.1, step=0.05,
+    help="El SL se coloca un poco más allá del pivote (arriba para SHORT, abajo para LONG), para no quedar exacto en el nivel.",
+)
+risk_reward = st.sidebar.slider(
+    "Relación Riesgo:Beneficio (TP)", 0.5, 10.0, 1.7, step=0.1,
+    help="Entrada = valor de la EMA en la vela de la señal. TP = entrada + (riesgo × esta relación).",
+)
 
 st.sidebar.subheader("Rango de datos (escaneo rápido)")
 scan_bars_5m = st.sidebar.slider("Velas 5m por símbolo (escaneo)", 100, 600, 200, step=50)
@@ -417,6 +533,32 @@ if tg_enabled and (not tg_token or not tg_chat_id):
     st.sidebar.warning("Completa el token y el Chat ID para activar las alertas.")
 
 # ────────────────────────────────────────────────────────────────
+# Botón Iniciar / Detener
+# ────────────────────────────────────────────────────────────────
+if "running" not in st.session_state:
+    st.session_state["running"] = True
+
+col_btn1, col_btn2, col_status = st.columns([1, 1, 4])
+with col_btn1:
+    if st.button("▶️ Iniciar", use_container_width=True,
+                 disabled=st.session_state["running"]):
+        st.session_state["running"] = True
+        st.rerun()
+with col_btn2:
+    if st.button("⏸️ Detener", use_container_width=True,
+                 disabled=not st.session_state["running"]):
+        st.session_state["running"] = False
+        st.rerun()
+with col_status:
+    if st.session_state["running"]:
+        st.success("🟢 Escaneo activo — buscando señales y enviando alertas")
+    else:
+        st.warning("🟡 Detenido — sin nuevas llamadas a Bitunix ni alertas. Mostrando el último dato calculado.")
+
+if autorefresh_on and st.session_state["running"]:
+    st_autorefresh(interval=refresh_seconds * 1000, key="auto_refresh")
+
+# ────────────────────────────────────────────────────────────────
 # Estado de sesión para deduplicar alertas
 # ────────────────────────────────────────────────────────────────
 if "alerted" not in st.session_state:
@@ -425,55 +567,68 @@ if "alerted" not in st.session_state:
 # ────────────────────────────────────────────────────────────────
 # Escaneo de todos los símbolos
 # ────────────────────────────────────────────────────────────────
-results = {}
-errors = {}
+if st.session_state["running"]:
+    results = {}
+    errors = {}
 
-progress = st.progress(0.0, text="Escaneando símbolos en Bitunix...")
-for idx, sym in enumerate(symbols):
-    df5, err = build_signals(
-        user_symbol=sym, ema_len=ema_len, fb_l=fb_l, fb_r=fb_r, expiry=expiry,
-        rsi_len=rsi_len, os_lvl=os_lvl, ob_lvl=ob_lvl, max_dist=max_dist,
-        use_div=use_div, use_ob=use_ob, mode_and=(mode == "Todas (AND)"),
-        bars_5m=scan_bars_5m, bars_1h=scan_bars_1h,
-    )
-    if err:
-        errors[sym] = err
-    else:
-        results[sym] = df5
-    progress.progress((idx + 1) / max(len(symbols), 1), text=f"Escaneando {sym}...")
-progress.empty()
+    progress = st.progress(0.0, text="Escaneando símbolos en Bitunix...")
+    for idx, sym in enumerate(symbols):
+        df5, err = build_signals(
+            user_symbol=sym, ema_len=ema_len, fb_l=fb_l, fb_r=fb_r, expiry=expiry,
+            rsi_len=rsi_len, os_lvl=os_lvl, ob_lvl=ob_lvl, max_dist=max_dist,
+            use_div=use_div, risk_reward=risk_reward, sl_buffer_pct=sl_buffer_pct,
+            bars_5m=scan_bars_5m, bars_1h=scan_bars_1h,
+        )
+        if err:
+            errors[sym] = err
+        else:
+            results[sym] = df5
+        progress.progress((idx + 1) / max(len(symbols), 1), text=f"Escaneando {sym}...")
+    progress.empty()
+
+    # Se guarda para poder mostrarlo "congelado" si el usuario detiene el escaneo.
+    st.session_state["last_results"] = results
+    st.session_state["last_errors"] = errors
+    st.session_state["last_symbols"] = symbols
+else:
+    results = st.session_state.get("last_results", {})
+    errors = st.session_state.get("last_errors", {})
+    symbols = st.session_state.get("last_symbols", symbols)
 
 # ────────────────────────────────────────────────────────────────
 # Disparo de alertas de Telegram para señales nuevas
 # ────────────────────────────────────────────────────────────────
 new_alerts = []
-for sym, df5 in results.items():
-    last = df5.iloc[-1]
-    ts = df5.index[-1]
-    if last["long_signal"]:
-        key = (sym, "LONG", ts)
-        if key not in st.session_state["alerted"]:
-            st.session_state["alerted"].add(key)
-            new_alerts.append((sym, "LONG", ts, last["Close"]))
-    if last["short_signal"]:
-        key = (sym, "SHORT", ts)
-        if key not in st.session_state["alerted"]:
-            st.session_state["alerted"].add(key)
-            new_alerts.append((sym, "SHORT", ts, last["Close"]))
+if st.session_state["running"]:
+    for sym, df5 in results.items():
+        last = df5.iloc[-1]
+        ts = df5.index[-1]
+        if last["long_signal"]:
+            key = (sym, "LONG", ts)
+            if key not in st.session_state["alerted"]:
+                st.session_state["alerted"].add(key)
+                new_alerts.append((sym, "LONG", ts, last["entry"], last["sl"], last["tp"]))
+        if last["short_signal"]:
+            key = (sym, "SHORT", ts)
+            if key not in st.session_state["alerted"]:
+                st.session_state["alerted"].add(key)
+                new_alerts.append((sym, "SHORT", ts, last["entry"], last["sl"], last["tp"]))
 
-if new_alerts and tg_enabled and tg_token and tg_chat_id:
-    for sym, tipo, ts, price in new_alerts:
-        emoji = "🟢" if tipo == "LONG" else "🔴"
-        ts_local = to_local(ts)
-        msg = (
-            f"{emoji} {tipo} — {sym} (PERP)\n"
-            f"Precio: {price:.4f}\n"
-            f"Hora: {ts_local.strftime('%Y-%m-%d %H:%M')} ({tz_name})"
-        )
-        send_telegram_message(tg_token, tg_chat_id, msg)
+    if new_alerts and tg_enabled and tg_token and tg_chat_id:
+        for sym, tipo, ts, entry, sl, tp in new_alerts:
+            emoji = "🟢" if tipo == "LONG" else "🔴"
+            ts_local = to_local(ts)
+            msg = (
+                f"{emoji} {tipo} — {sym} (PERP)\n"
+                f"Entrada: {entry:.4f}\n"
+                f"SL: {sl:.4f}\n"
+                f"TP: {tp:.4f}\n"
+                f"Hora: {ts_local.strftime('%Y-%m-%d %H:%M')} ({tz_name})"
+            )
+            send_telegram_message(tg_token, tg_chat_id, msg)
 
-if new_alerts:
-    st.toast(f"{len(new_alerts)} señal(es) nueva(s) detectada(s)", icon="🚨")
+    if new_alerts:
+        st.toast(f"{len(new_alerts)} señal(es) nueva(s) detectada(s)", icon="🚨")
 
 # ────────────────────────────────────────────────────────────────
 # Tabla resumen
@@ -532,7 +687,7 @@ if valid_symbols:
     df5_detail, err_detail = build_signals(
         user_symbol=selected, ema_len=ema_len, fb_l=fb_l, fb_r=fb_r, expiry=expiry,
         rsi_len=rsi_len, os_lvl=os_lvl, ob_lvl=ob_lvl, max_dist=max_dist,
-        use_div=use_div, use_ob=use_ob, mode_and=(mode == "Todas (AND)"),
+        use_div=use_div, risk_reward=risk_reward, sl_buffer_pct=sl_buffer_pct,
         bars_5m=detail_bars_5m, bars_1h=detail_bars_1h,
     )
 
@@ -573,13 +728,48 @@ if valid_symbols:
         sig_hist = df5_detail[df5_detail["long_signal"] | df5_detail["short_signal"]].copy()
         if not sig_hist.empty:
             sig_hist["Tipo"] = np.where(sig_hist["long_signal"], "LONG", "SHORT")
-            hist = sig_hist[["Tipo", "Close", "rsi1h"]].rename(
-                columns={"Close": "Precio", "rsi1h": "RSI 1H"})
+            hist = sig_hist[["Tipo", "entry", "sl", "tp", "rsi1h"]].rename(
+                columns={"entry": "Entrada", "sl": "SL", "tp": "TP", "rsi1h": "RSI 1H"})
             hist.index = hist.index.map(to_local).tz_localize(None)
             hist.index.name = f"Fecha/Hora ({tz_name})"
             st.dataframe(hist.sort_index(ascending=False), use_container_width=True)
         else:
             st.info("Sin señales en el rango seleccionado para este símbolo.")
+
+        with st.expander("🔍 Diagnóstico: pivotes, armado y filtro 1H (vela por vela)"):
+            st.caption(
+                "Compara esta tabla contra TradingView vela por vela para ver "
+                "exactamente en qué momento se armó/desarmó cada lado y qué "
+                "mostraba el filtro 1H en cada instante."
+            )
+
+            pivots = df5_detail[
+                df5_detail["pivot_high"].notna() | df5_detail["pivot_low"].notna()
+            ].copy()
+            if not pivots.empty:
+                pivots["Tipo pivote"] = np.where(
+                    pivots["pivot_high"].notna(), "Alto (arma SHORT)", "Bajo (arma LONG)")
+                pivots["Precio pivote"] = pivots["pivot_high"].fillna(pivots["pivot_low"])
+                st.write("**Pivotes detectados**")
+                st.dataframe(
+                    pivots[["Tipo pivote", "Precio pivote"]].sort_index(ascending=False),
+                    use_container_width=True,
+                )
+            else:
+                st.write("Sin pivotes en este rango.")
+
+            st.write("**Estado vela por vela (últimas 60 velas)**")
+            debug_cols = df5_detail[[
+                "Close", "ema", "armed_long", "armed_short", "cross_up", "cross_down",
+                "rsi1h", "bull_div_active", "bear_div_active", "long_signal", "short_signal",
+            ]].tail(60).sort_index(ascending=False).copy()
+            debug_cols = debug_cols.rename(columns={
+                "Close": "Precio", "ema": "EMA", "armed_long": "Armado LONG",
+                "armed_short": "Armado SHORT", "cross_up": "Cruce↑", "cross_down": "Cruce↓",
+                "rsi1h": "RSI 1H", "bull_div_active": "Div. alcista", "bear_div_active": "Div. bajista",
+                "long_signal": "SEÑAL LONG", "short_signal": "SEÑAL SHORT",
+            })
+            st.dataframe(debug_cols, use_container_width=True)
 else:
     st.info("No hay símbolos con datos disponibles todavía.")
 

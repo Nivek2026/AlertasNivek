@@ -515,9 +515,6 @@ st.sidebar.subheader("Actualización automática")
 autorefresh_on = st.sidebar.checkbox("Refrescar automáticamente", value=True)
 refresh_seconds = st.sidebar.slider("Cada cuántos segundos", 30, 300, 60)
 
-if autorefresh_on:
-    st_autorefresh(interval=refresh_seconds * 1000, key="auto_refresh")
-
 # ────────────────────────────────────────────────────────────────
 # Encabezado
 # ────────────────────────────────────────────────────────────────
